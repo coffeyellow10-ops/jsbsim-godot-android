@@ -1,0 +1,125 @@
+name: android2
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: criar arquivos
+        run: |
+          cat > jsb.cpp <<'FIM'
+          #include <gdextension_interface.h>
+          #include <godot_cpp/classes/node.hpp>
+          #include <godot_cpp/core/class_db.hpp>
+          #include <godot_cpp/godot.hpp>
+          #include <godot_cpp/variant/utility_functions.hpp>
+          #include <FGFDMExec.h>
+          #include <initialization/FGInitialCondition.h>
+          #include <input_output/FGPropertyManager.h>
+          #include <memory>
+          using namespace godot;
+
+          // Ponte fina: toda a fisica e do JSBSim.
+          class JSBSimFDM : public Node {
+              GDCLASS(JSBSimFDM, Node)
+              std::unique_ptr<JSBSim::FGFDMExec> fdm;
+              double acc = 0.0;
+          protected:
+              static void _bind_methods() {
+                  ClassDB::bind_method(D_METHOD("load_model", "root", "model"), &JSBSimFDM::load_model);
+                  ClassDB::bind_method(D_METHOD("run_ic"), &JSBSimFDM::run_ic);
+                  ClassDB::bind_method(D_METHOD("step", "delta"), &JSBSimFDM::step);
+                  ClassDB::bind_method(D_METHOD("set_prop", "name", "value"), &JSBSimFDM::set_prop);
+                  ClassDB::bind_method(D_METHOD("get_prop", "name"), &JSBSimFDM::get_prop);
+                  ClassDB::bind_method(D_METHOD("has_prop", "name"), &JSBSimFDM::has_prop);
+              }
+          public:
+              bool load_model(const String &root, const String &model) {
+                  acc = 0.0;
+                  try {
+                      fdm = std::make_unique<JSBSim::FGFDMExec>();
+                      std::string r = root.utf8().get_data();
+                      fdm->SetRootDir(SGPath::fromUtf8(r));
+                      fdm->SetAircraftPath(SGPath("aircraft"));
+                      fdm->SetEnginePath(SGPath("engine"));
+                      fdm->SetSystemsPath(SGPath("systems"));
+                      if (fdm->LoadModel(model.utf8().get_data())) return true;
+                  } catch (const std::exception &e) { UtilityFunctions::printerr(e.what()); }
+                  catch (...) { UtilityFunctions::printerr("JSBSim: erro ao carregar"); }
+                  fdm.reset();
+                  return false;
+              }
+              bool run_ic() {
+                  try { return fdm && fdm->RunIC(); }
+                  catch (const std::exception &e) { UtilityFunctions::printerr(e.what()); }
+                  catch (...) {}
+                  return false;
+              }
+              bool step(double delta) {
+                  if (!fdm) return false;
+                  acc += delta > 0.1 ? 0.1 : delta;
+                  try {
+                      while (acc >= fdm->GetDeltaT()) {
+                          acc -= fdm->GetDeltaT();
+                          if (!fdm->Run()) return false;
+                      }
+                  } catch (const std::exception &e) { UtilityFunctions::printerr(e.what()); return false; }
+                  catch (...) { return false; }
+                  return true;
+              }
+              void set_prop(const String &n, double v) { if (fdm) fdm->SetPropertyValue(n.utf8().get_data(), v); }
+              bool has_prop(const String &n) { return fdm && fdm->GetPropertyManager()->HasNode(n.utf8().get_data()); }
+              double get_prop(const String &n) { return has_prop(n) ? fdm->GetPropertyValue(n.utf8().get_data()) : 0.0; }
+          };
+
+          static void init(ModuleInitializationLevel l) {
+              if (l == MODULE_INITIALIZATION_LEVEL_SCENE) GDREGISTER_CLASS(JSBSimFDM);
+          }
+          static void term(ModuleInitializationLevel) {}
+          extern "C" GDExtensionBool GDE_EXPORT jsbsim_init(GDExtensionInterfaceGetProcAddress p, GDExtensionClassLibraryPtr l, GDExtensionInitialization *i) {
+              GDExtensionBinding::InitObject o(p, l, i);
+              o.register_initializer(init);
+              o.register_terminator(term);
+              return o.init();
+          }
+          FIM
+          cat > CMakeLists.txt <<'FIM'
+          cmake_minimum_required(VERSION 3.20)
+          project(gdjsbsim CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          add_subdirectory(${GODOTCPP} godot-cpp)
+          add_library(gdjsbsim SHARED jsb.cpp)
+          target_include_directories(gdjsbsim PRIVATE ${JSB}/src)
+          target_link_libraries(gdjsbsim PRIVATE godot-cpp::template_release ${JSBLIB})
+          target_compile_definitions(gdjsbsim PRIVATE JSBSIM_STATIC_LINK)
+          target_link_options(gdjsbsim PRIVATE -Wl,-z,max-page-size=16384)
+          FIM
+          cat > profile.json <<'FIM'
+          {"enabled_classes":["Node","OS","Engine"]}
+          FIM
+      - name: fontes
+        run: |
+          fetch() { git init -q $1 && git -C $1 fetch -q --depth 1 $2 $3 && git -C $1 checkout -q FETCH_HEAD; }
+          fetch jsbsim https://github.com/JSBSim-Team/jsbsim eee3eb08cc2a7d7e0974cdbfcffc98257a457564
+          fetch godot-cpp https://github.com/godotengine/godot-cpp 714c9e2c165db2dcb7e6ea57e62a04204d3cfbfa
+      - name: compilar
+        run: |
+          exec > >(tee log.txt) 2>&1
+          A="-DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release"
+          cmake -S jsbsim -B bj $A -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_DOCS=OFF -DBUILD_PYTHON_MODULE=OFF
+          cmake --build bj --target libJSBSim -j4
+          cmake -S . -B be $A -DGODOTCPP=$PWD/godot-cpp -DGODOTCPP_TARGET=template_release -DGODOTCPP_BUILD_PROFILE=$PWD/profile.json -DGODOTCPP_DISABLE_EXCEPTIONS=OFF -DJSB=$PWD/jsbsim -DJSBLIB=$PWD/bj/src/libJSBSim.a
+          cmake --build be --target gdjsbsim -j4
+          $ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip be/libgdjsbsim.so
+      - name: publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create b2-$GITHUB_RUN_NUMBER be/libgdjsbsim.so --repo $GITHUB_REPOSITORY --title b2-$GITHUB_RUN_NUMBER --notes build
+      - name: relatar erro
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -m8 -A2 -E 'error:|Error [0-9]|CMake Error|undefined' log.txt | cut -c1-300 | while read -r l; do echo "::error::$l"; done
+          gh release create log-$GITHUB_RUN_NUMBER log.txt --repo $GITHUB_REPOSITORY --notes erro
